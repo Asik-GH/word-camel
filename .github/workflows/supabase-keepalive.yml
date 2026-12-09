@@ -1,0 +1,67 @@
+# Робот облака Word Camel. Каждый день:
+#  1) делает один лёгкий запрос к базе — так бесплатный проект Supabase не «засыпает»
+#     (после недели без запросов Supabase ставит его на паузу, и в игре перестают работать
+#     вход, уровни игроков и дуэли);
+#  2) проверяет жалобы на уровни игроков. Если на какой-то видимый уровень пожаловались,
+#     запуск помечается красным — и GitHub присылает письмо. Apple требует реагировать
+#     на жалобы в течение суток.
+#
+# Что делать с письмом о жалобах: Supabase → Table Editor → levels → найти уровень по id.
+#   Плохой уровень        → hidden = true  (пропадёт из ленты у всех).
+#   С уровнем всё в порядке → reports = 0  (жалобы сочтены ложными, робот успокоится).
+#
+# Робот работает в ОТКРЫТОМ репозитории сайта Asik-GH/word-camel (туда его кладёт tools/publish-site.mjs):
+# там GitHub Actions бесплатны. В закрытом репозитории игры этот workflow выключен (Actions → Disable).
+# Журнал запусков там виден всем, поэтому названия уровней в него не печатаются — только id.
+#
+# Нужны два секрета репозитория (Settings → Secrets and variables → Actions):
+#   SUPABASE_URL              — как EXPO_PUBLIC_SUPABASE_URL в .env.local
+#   SUPABASE_PUBLISHABLE_KEY  — как EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY в .env.local
+# Ключ публичный (он и так есть внутри игры), секреты — просто чтобы не хранить его в коде.
+# Запустить вручную: вкладка Actions → Cloud robot → Run workflow.
+name: Cloud robot
+
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  cloud:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+    steps:
+      - name: Keep the database awake
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_KEY" ]; then
+            echo "::error::Secrets SUPABASE_URL / SUPABASE_PUBLISHABLE_KEY are not set"
+            exit 1
+          fi
+          code=$(curl -sS -o /dev/null -w '%{http_code}' --retry 3 --retry-delay 20 \
+            -H "apikey: $SUPABASE_KEY" \
+            "$SUPABASE_URL/rest/v1/levels?select=id&limit=1")
+          echo "HTTP $code"
+          if [ "$code" != "200" ]; then
+            echo "::error::Supabase answered $code — the project may be paused. Open the dashboard and press Restore."
+            exit 1
+          fi
+
+      - name: Check reported levels
+        run: |
+          body=$(curl -sS --fail --retry 3 --retry-delay 20 \
+            -H "apikey: $SUPABASE_KEY" \
+            "$SUPABASE_URL/rest/v1/levels?select=id,name,reports,created_at&reports=gt.0&order=reports.desc&limit=50")
+          count=$(echo "$body" | jq 'length')
+          if [ "$count" = "0" ]; then
+            echo "No reports. All good."
+            exit 0
+          fi
+          echo "Levels with reports (still visible in the feed):"
+          echo "$body" | jq -r '.[] | "  \(.reports) report(s) — id \(.id)"'
+          echo "::error::$count reported level(s) need a look: set hidden = true for bad ones, or reports = 0 if the level is fine."
+          exit 1
